@@ -10,4 +10,6 @@ pub mod logger;
 pub mod protocol;
 pub mod sync_engine;
 pub mod theme;
+pub mod update;
 pub mod win_clip;
+pub mod win_dark_menu;

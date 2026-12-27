@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Ifboard LAN clipboard sync (Rust + CPUI, v3 protocol compatible)"
+repository = "https://github.com/NiButCrazy/ifboard-clip-sync"
 
 [build-dependencies]
 embed-resource = "3"
@@ -17,10 +18,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 dirs = "6"
+opener = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rand = "0.8"
 chrono = "0.4"
 thiserror = "2"
-opener = "0.9"
 
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 

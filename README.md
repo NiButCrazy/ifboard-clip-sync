@@ -3,10 +3,13 @@
 纯局域网剪贴板同步工具，与手机端 Ifboard（v3 协议）直接互通，不依赖任何公网中继或云盘。
 界面使用 **CPUI 0.4.3**（`cpui`、`cpui-desktop`、`cpui-notify`）构建，布局与主题**照抄移植自 [FeatherKit](https://github.com/Mystic-Stars/FeatherKit)**（Winc 同源设计）：无边框岛式布局、圆角卡片浮在 `frame` 底色上、侧栏动画收起、上方居中设置弹窗卡片（`group` + `option_row` 分组行）、四套内置配色与深浅色跟随系统。
 
+## 软件截图
+
+![软件截图](docs/assets/p1.png)
+
 ## 运行产物
 
-- 单文件可执行程序（已内嵌 `assets/logo.ico` 图标）：`release/ifboard-clip-sync.exe`
-- 标准 Cargo 构建输出：`target/release/ifboard-clip-sync.exe`
+- 单文件可执行程序（已内嵌 `assets/logo.ico` 图标），标准 Cargo 构建输出：`target/release/ifboard-clip-sync.exe`（项目内不额外维护 `release/` 副本目录）
 - 命令行参数：
   - 无参数：按设置中的「静默启动」决定是弹主窗口还是直接后台运行。
   - `--silent` 或 `--background`：强制静默启动进后台。
@@ -75,6 +78,11 @@
   - 点「修改」后按下新组合键，`Esc` 取消；必须含 Ctrl/Alt/Shift，不支持 Win 键，两个快捷键不能相同。
   - 占用冲突自动回滚旧快捷键（注销旧 → 注册新失败 → 恢复旧）。
   - 持久化到 `HotkeyShow` / `HotkeyToggleSync`；切换同步时弹 **Windows 系统 Toast 通知**（`.show_in_front(true)`，前台有窗口也能弹出），点击通知唤出主窗口。
+- **更新分类**（参考 FeatherKit `Updates`）：
+  - 「检查更新」：使用 `reqwest 0.12`（`blocking` + `rustls-tls`）在独立后台线程查询 GitHub `releases/latest`，显示当前版本与检查状态（loading / 最新 / 新版 / 错误）。手动检查发现新版直接弹出 FeatherKit 风格更新说明弹窗（版本对比、可滚动 Markdown 更新说明、「在 GitHub 查看」「跳过此版本」「稍后」「前往下载」按钮，跳浏览器打开发布页下载）；后台自动检查发现新版仅弹出轻量提示，跳过版本记录在 `SkippedVersion`。
+  - 「启动时自动检查更新」开关：默认开启，持久化到共享 `settings.json` 的 `CheckUpdatesOnStartup`（自动检查失败如断网仅写日志，不弹窗打扰）。
+- **关于分类**（照抄 FeatherKit `About`）：居中 `product` 卡片（64×64 图标 + 大号标题 + 版本号）、「更多」分组里的三个链接按钮（GitHub 仓库 / 发布版本 / CPUI 官网，带 `ExternalLink` 图标，统一用 `opener` 打开默认浏览器）以及底部居中说明文字。
+- 设置弹窗采用 FeatherKit 原版动画机制：每帧渲染模态层，由内部 `ui.animate` 驱动打开淡入上浮、关闭淡出下沉并在透明度归零后停止绘制（淡出期间内部输入禁用）。
 
 ## 后台与内存策略（托盘图标可配置，默认显示）
 

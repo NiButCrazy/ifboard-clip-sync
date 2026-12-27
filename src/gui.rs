@@ -29,6 +29,7 @@ use crate::theme::{
     self, AppearancePref, DarkTheme, LightTheme, ThemeSettings, ISLAND_GAP, RADIUS_CARD, RADIUS_PANEL,
     RADIUS_ROW,
 };
+use crate::update::{self, UpdateChecker, UpdateEvent, UpdateState};
 
 const APP_TITLE: &str = "Ifboard 剪贴板同步";
 const INSTANCE_ID: &str = "ifboard-clip-sync-lan-v1";
@@ -113,6 +114,8 @@ pub fn run_app() -> Result<(), cpui::Error> {
 
     let silent_start = snap.silent_start || arg_silent;
 
+    let update_checker = UpdateChecker::new(&settings);
+
     let app = ClipSyncApp {
         settings,
         devices,
@@ -124,6 +127,7 @@ pub fn run_app() -> Result<(), cpui::Error> {
         tray: None,
         tray_icon_bmp: None,
         tray_last_sync_on: None,
+        tray_last_tip: None,
         notifications: None,
         hotkey_show_sc: parse_hotkey_text(&snap.hotkey_show)
             .unwrap_or_else(|_| parse_hotkey_text("Alt+V").unwrap()),
@@ -144,11 +148,13 @@ pub fn run_app() -> Result<(), cpui::Error> {
         settings_open: false,
         settings_section: SettingsSection::General,
         settings_query: String::new(),
+        update_checker,
+        startup_update_checked: false,
 
-        close_to_bg: false,
         exiting: false,
         in_background: silent_start,
         close_hover: false,
+        applied_dark_mode: None,
         first_ui_frame: true,
 
         thumb_cache: HashMap::new(),
@@ -223,15 +229,17 @@ enum SettingsSection {
     Appearance,
     Pairing,
     Shortcuts,
+    Updates,
     About,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 5] = [
+    const ALL: [SettingsSection; 6] = [
         Self::General,
         Self::Appearance,
         Self::Pairing,
         Self::Shortcuts,
+        Self::Updates,
         Self::About,
     ];
 
@@ -241,6 +249,7 @@ impl SettingsSection {
             Self::Appearance => "外观",
             Self::Pairing => "配对码",
             Self::Shortcuts => "快捷键",
+            Self::Updates => "更新",
             Self::About => "关于",
         }
     }
@@ -251,6 +260,7 @@ impl SettingsSection {
             Self::Appearance => IconName::Contrast,
             Self::Pairing => IconName::Shield,
             Self::Shortcuts => IconName::Keyboard,
+            Self::Updates => IconName::Download,
             Self::About => IconName::Info,
         }
     }
@@ -279,6 +289,9 @@ enum SRow {
     HotkeyShow,
     HotkeyToggle,
     OpenConfigDir,
+    UpdateCheck,
+    UpdateStartup,
+    Links,
 }
 
 struct SGroup {
@@ -306,6 +319,7 @@ const SGROUPS: &[SGroup] = &[
             SRow::ShowTray,
             SRow::SilentStart,
             SRow::AlwaysOnTop,
+            SRow::OpenConfigDir,
             SRow::HideToBg,
             SRow::QuitApp,
         ],
@@ -331,9 +345,14 @@ const SGROUPS: &[SGroup] = &[
         rows: &[SRow::HotkeyShow, SRow::HotkeyToggle],
     },
     SGroup {
+        section: SettingsSection::Updates,
+        title: "更新",
+        rows: &[SRow::UpdateCheck, SRow::UpdateStartup],
+    },
+    SGroup {
         section: SettingsSection::About,
-        title: "配置与数据",
-        rows: &[SRow::OpenConfigDir],
+        title: "更多",
+        rows: &[SRow::Links],
     },
 ];
 
@@ -458,6 +477,7 @@ struct ClipSyncApp {
     tray: Option<Tray>,
     tray_icon_bmp: Option<Bitmap>,
     tray_last_sync_on: Option<bool>,
+    tray_last_tip: Option<String>,
     notifications: Option<Notifications>,
     hotkey_show_sc: Shortcut,
     hotkey_toggle_sc: Shortcut,
@@ -476,11 +496,13 @@ struct ClipSyncApp {
     settings_open: bool,
     settings_section: SettingsSection,
     settings_query: String,
+    update_checker: UpdateChecker,
+    startup_update_checked: bool,
 
-    close_to_bg: bool,
     exiting: bool,
     in_background: bool,
     close_hover: bool,
+    applied_dark_mode: Option<bool>,
     first_ui_frame: bool,
 
     thumb_cache: HashMap<String, Bitmap>,
@@ -506,13 +528,14 @@ struct ClipSyncApp {
 
 impl ClipSyncApp {
     fn show_main_window(&mut self, app: &mut AppControl<'_>, token: Option<&str>) {
-        self.close_to_bg = false;
         if self.in_background {
             self.in_background = false;
             set_low_priority(false);
         }
-        let (l, d) = self.theme_cfg.pair();
-        app.open_window(Window::MAIN, window_options(l, d, self.theme_cfg.appearance.into()));
+        if !app.windows().contains(&Window::MAIN) {
+            let (l, d) = self.theme_cfg.pair();
+            app.open_window(Window::MAIN, window_options(l, d, self.theme_cfg.appearance.into()));
+        }
         app.show_window(Window::MAIN);
         app.focus_window_with_token(Window::MAIN, token);
     }
@@ -528,6 +551,7 @@ impl ClipSyncApp {
                         tray.wake_with(app.waker());
                         tray.set_tooltip("Ifboard 剪贴板同步");
                         self.tray_last_sync_on = None;
+                        self.tray_last_tip = None;
                         self.tray = Some(tray);
                     }
                     Err(e) => {
@@ -643,17 +667,23 @@ impl ClipSyncApp {
         } else if self.tray.is_some() {
             self.tray = None;
             self.tray_last_sync_on = None;
+            self.tray_last_tip = None;
         }
 
         if let Some(tray) = &self.tray {
             let sync_on = self.settings.snapshot().clipboard_sync_enabled;
+            let online = self.engine.snapshot_ui().peers.len();
+            let tip = format!(
+                "Ifboard 剪贴板同步\n剪贴板同步：{}\n在线设备：{} 台",
+                if sync_on { "已开启" } else { "已关闭" },
+                online
+            );
+            if self.tray_last_tip.as_deref() != Some(tip.as_str()) {
+                self.tray_last_tip = Some(tip.clone());
+                tray.set_tooltip(&tip);
+            }
             if self.tray_last_sync_on != Some(sync_on) {
                 self.tray_last_sync_on = Some(sync_on);
-                tray.set_tooltip(if sync_on {
-                    "Ifboard 剪贴板同步（同步已开启）"
-                } else {
-                    "Ifboard 剪贴板同步（同步已关闭）"
-                });
                 tray.set_menu(
                     &TrayMenu::new()
                         .item(TrayItem::new("open", "显示主窗口"))
@@ -728,7 +758,7 @@ impl ClipSyncApp {
             for ev in gs.events() {
                 if let GsEvent::Pressed(sc) = ev {
                     if sc == self.hotkey_show_sc {
-                        if !app.windows().contains(&Window::MAIN) || self.close_to_bg {
+                        if !app.is_window_visible(Window::MAIN) {
                             self.show_main_window(app, None);
                         } else {
                             app.show_window(Window::MAIN);
@@ -974,14 +1004,14 @@ impl ClipSyncApp {
             .children_with_response(|ui| {
                 ui.icon(IconName::Close).size(14).text_color(glyph_color);
             });
-        ui.tooltip(&resp, "关闭窗口到后台（点 exe、托盘或快捷键唤出）");
+        ui.tooltip(&resp, "关闭窗口到后台");
         let hovered = resp.hovered();
         if hovered != was_hovered {
             self.close_hover = hovered;
             ui.request_repaint();
         }
         if resp.clicked() {
-            self.close_to_bg = true;
+            ui.hide_window();
         }
     }
 
@@ -1615,9 +1645,8 @@ impl ClipSyncApp {
     // ------------------------------------------------------------------
 
     fn render_settings_modal(&mut self, ui: &mut Ui<'_>) {
-        if !self.settings_open {
-            return;
-        }
+        // 与 FeatherKit `settings_page::show` 一致：每帧都调用 modal，内部动画归零后自动停止渲染，
+        // 这样关闭时才会有平滑的淡出过程（淡出期间 `disabled(!live)` 不响应输入）。
         let mut open = self.settings_open;
         let mut close = false;
         let allow_escape = self.recording_hotkey.is_none()
@@ -1670,6 +1699,19 @@ impl ClipSyncApp {
         );
 
         self.settings_open = open && !close;
+    }
+
+    fn update_status_desc(&self) -> String {
+        let ver = env!("CARGO_PKG_VERSION");
+        match self.update_checker.state() {
+            UpdateState::Idle => format!("当前版本 v{ver}"),
+            UpdateState::Checking { .. } => "正在从 GitHub 检查最新版本…".into(),
+            UpdateState::UpToDate { latest_tag } => format!("当前已是最新版本（{latest_tag}）"),
+            UpdateState::Available { release, .. } => {
+                format!("发现新版本 {}，点击查看更新详情", release.tag_name)
+            }
+            UpdateState::Error { message } => format!("检查失败：{message}"),
+        }
     }
 
     fn render_settings_nav(&mut self, ui: &mut Ui<'_>) {
@@ -1777,6 +1819,15 @@ impl ClipSyncApp {
         if searching && !any {
             ui.text("没有找到匹配的设置项").muted();
         }
+
+        if !searching && self.settings_section == SettingsSection::About {
+            let dim = theme::text_dim(&ui.theme());
+            ui.row().w_fill().px(4).justify_center().children(|ui| {
+                ui.text("纯局域网剪贴板同步 · 兼容 Ifboard 协议 · 界面基于 CPUI 构建")
+                    .text_sm()
+                    .text_color(dim);
+            });
+        }
     }
 
     fn row_visible(&self, row: SRow) -> bool {
@@ -1811,9 +1862,9 @@ impl ClipSyncApp {
                     }
                 });
             }
-            SRow::HideToBg => option_row(ui, IconName::SidebarCollapsed, "隐藏窗口到后台", Some("销毁主窗口释放界面内存，进程继续后台同步".into()), |ui| {
+            SRow::HideToBg => option_row(ui, IconName::SidebarCollapsed, "隐藏窗口到后台", Some("立即隐藏主窗口并释放界面缓存，进程继续低占用后台同步".into()), |ui| {
                 if ui.button("隐藏窗口").outline().clicked() {
-                    self.close_to_bg = true;
+                    ui.hide_window();
                 }
             }),
             SRow::QuitApp => option_row(ui, IconName::Close, "完全退出软件", Some("停止剪贴板同步并结束后台常驻进程".into()), |ui| {
@@ -1995,23 +2046,106 @@ impl ClipSyncApp {
                     }
                 }
             }),
+            SRow::UpdateCheck => {
+                let desc = self.update_status_desc();
+                let checking = self.update_checker.is_checking();
+                let has_available = matches!(self.update_checker.state(), UpdateState::Available { .. });
+                option_row(ui, IconName::Refresh, "检查更新", Some(desc), |ui| {
+                    if has_available {
+                        if ui.button("查看更新").primary().small().clicked() {
+                            ui.open_dialog("software_update");
+                        }
+                        if ui
+                            .button("重新检查")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Refresh)
+                            .icon_only()
+                            .tooltip("重新检查")
+                            .clicked()
+                        {
+                            self.update_checker.start_check(true);
+                        }
+                    } else {
+                        let btn = ui
+                            .button(if checking { "检查中…" } else { "检查更新" })
+                            .outline()
+                            .small()
+                            .loading(checking)
+                            .disabled(checking);
+                        if btn.clicked() {
+                            self.update_checker.start_check(true);
+                        }
+                    }
+                });
+            }
+            SRow::UpdateStartup => {
+                let cur = self.settings.get_bool("CheckUpdatesOnStartup", true);
+                option_row(
+                    ui,
+                    IconName::Monitor,
+                    "启动时自动检查更新",
+                    Some("默认开启；后台静默检查一次，发现新版本时仅提示、不自动下载".into()),
+                    |ui| {
+                        let mut v = cur;
+                        if ui.switch(&mut v, "").changed() {
+                            let _ = self.settings.update(move |m| {
+                                m.insert("CheckUpdatesOnStartup".into(), Value::Bool(v));
+                            });
+                        }
+                    },
+                );
+            }
+            SRow::Links => option_row(
+                ui,
+                IconName::Link,
+                "相关链接",
+                Some("GitHub 仓库、发布版本页与 CPUI 框架官网".into()),
+                |ui| {
+                    for (label, url) in [
+                        ("GitHub 仓库", update::GITHUB_REPO_URL),
+                        ("发布版本", update::GITHUB_RELEASES_URL),
+                        ("CPUI 官网", update::CPUI_SITE_URL),
+                    ] {
+                        if ui
+                            .button(label)
+                            .link()
+                            .small()
+                            .icon_end(IconName::ExternalLink)
+                            .clicked()
+                        {
+                            if let Err(e) = update::open_external_url(url) {
+                                ui.toast(e);
+                            }
+                        }
+                    }
+                },
+            ),
         }
     }
 
     fn render_about_product(&mut self, ui: &mut Ui<'_>) {
-        group(ui, |ui| {
-            ui.row().w_fill().px(14).py(14).gap(12).items_center().children(|ui| {
+        // FeatherKit `product` 原版：64×64 图标、大号标题、版本小字居中于 group_bg 圆角卡片
+        let t = ui.theme();
+        let dim = theme::text_dim(&t);
+        let bg = theme::group_bg(&t);
+        ui.column()
+            .w_fill()
+            .pt(20)
+            .pb(16)
+            .gap(6)
+            .items_center()
+            .bg(bg)
+            .rounded(RADIUS_PANEL)
+            .children(|ui| {
                 if let Some(bmp) = brand_bitmap() {
-                    ui.image(bmp).size(36, 36);
+                    ui.image(bmp).size(64, 64);
                 }
-                ui.column().w_fill().gap(2).children(|ui| {
-                    ui.text("Ifboard 剪贴板同步").font_semibold().font_semibold();
-                    ui.text("Rust + CPUI · 纯局域网 v3 协议 · 界面主题移植自 FeatherKit / Winc")
-                        .text_sm()
-                        .muted();
-                });
+                ui.text("Ifboard 剪贴板同步").text_size(t.font_size + 7.0);
+                ui.text(format!("版本 {}", env!("CARGO_PKG_VERSION")))
+                    .text_sm()
+                    .text_color(dim);
             });
-        });
     }
 
     fn render_image_preview_modal(&mut self, ui: &mut Ui<'_>) {
@@ -2212,6 +2346,101 @@ impl ClipSyncApp {
             self.exiting = true;
         }
 
+        // 软件更新弹窗（参考 FeatherKit `update_dialog.rs` 的 Available 分支）
+        let available_release: Option<update::ReleaseInfo> = match self.update_checker.state() {
+            UpdateState::Available { release, .. } => Some(release.clone()),
+            _ => None,
+        };
+        ui.dialog("software_update").title("软件更新").children(|ui| {
+            ui.column().w(480).gap(14).children(|ui| {
+                if let Some(rel) = &available_release {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text(format!("发现新版本 {}", rel.tag_name)).font_semibold();
+                        let cur = env!("CARGO_PKG_VERSION");
+                        let latest_num = rel.tag_name.trim_start_matches(['v', 'V']);
+                        ui.text(format!("当前版本 {cur}  →  {latest_num}"))
+                            .text_sm()
+                            .muted();
+                    });
+                    if !rel.name.trim().is_empty() {
+                        ui.text(rel.name.clone()).text_sm().font_medium().muted();
+                    }
+
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        ui.text("更新说明").text_sm().font_semibold().muted();
+                        ui.scroll()
+                            .w_fill()
+                            .max_h(190)
+                            .p(12)
+                            .gap(4)
+                            .bg_muted()
+                            .rounded_md()
+                            .children(|ui| {
+                                let trimmed = rel.body.trim();
+                                if trimmed.is_empty() {
+                                    ui.text("发布页未填写更新说明，可点击「在 GitHub 查看」浏览详情。")
+                                        .text_sm()
+                                        .muted();
+                                } else {
+                                    for line in trimmed.lines() {
+                                        let clean = line.trim_end();
+                                        if clean.trim().is_empty() {
+                                            ui.column().h(4).children(|_| {});
+                                        } else if let Some(h) = clean
+                                            .strip_prefix("### ")
+                                            .or_else(|| clean.strip_prefix("## "))
+                                            .or_else(|| clean.strip_prefix("# "))
+                                        {
+                                            ui.text(h.to_string()).text_sm().font_semibold();
+                                        } else {
+                                            ui.text(clean.to_string()).text_sm().selectable();
+                                        }
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.row().w_fill().pt(4).gap(8).items_center().children(|ui| {
+                        if ui
+                            .button("在 GitHub 查看")
+                            .link()
+                            .small()
+                            .icon_end(IconName::ExternalLink)
+                            .clicked()
+                        {
+                            if let Err(e) = update::open_external_url(&rel.html_url) {
+                                ui.toast(e);
+                            }
+                        }
+                        ui.spacer();
+                        if ui.button("跳过此版本").ghost().small().clicked() {
+                            if let Err(e) =
+                                self.update_checker.skip_version(&rel.tag_name, &self.settings)
+                            {
+                                ui.toast(format!("保存跳过版本失败：{e}"));
+                            }
+                            ui.close_dialog("software_update");
+                        }
+                        if ui.button("稍后").outline().small().clicked() {
+                            ui.close_dialog("software_update");
+                        }
+                        if ui
+                            .button("前往下载")
+                            .primary()
+                            .small()
+                            .icon_end(IconName::ExternalLink)
+                            .clicked()
+                        {
+                            let _ = update::open_external_url(&rel.html_url);
+                            ui.close_dialog("software_update");
+                        }
+                    });
+                } else {
+                    ui.text("当前没有待下载的新版本。").muted();
+                }
+            });
+        });
+
         while let Some(msg) = self.pending_toasts.pop_front() {
             ui.toast(msg);
         }
@@ -2259,15 +2488,18 @@ impl ClipSyncApp {
 
 impl App for ClipSyncApp {
     fn close_requested(&mut self, _window: Window) -> bool {
-        if self.exiting {
-            return true;
-        }
-        self.close_to_bg = true;
-        false
+        // 放行系统原生关闭（Alt+F4 等）：CPUI 关闭后立刻触发 `update`，在其中做后台清理且不退出进程
+        true
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.register_initial_shortcuts();
+        if !self.startup_update_checked {
+            self.startup_update_checked = true;
+            if self.settings.get_bool("CheckUpdatesOnStartup", true) {
+                self.update_checker.start_check(false);
+            }
+        }
         self.poll_desktop_events(app);
 
         if self.exiting {
@@ -2278,14 +2510,7 @@ impl App for ClipSyncApp {
             return;
         }
 
-        if self.close_to_bg {
-            self.close_to_bg = false;
-            if app.windows().contains(&Window::MAIN) {
-                app.close_window(Window::MAIN);
-            }
-        }
-
-        if app.windows().is_empty() {
+        if !app.is_window_visible(Window::MAIN) {
             if !self.in_background {
                 self.enter_background_cleanup();
             }
@@ -2298,6 +2523,16 @@ impl App for ClipSyncApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         #[cfg(windows)]
         prevent_white_background_erase(ui.theme().background);
+        #[cfg(windows)]
+        {
+            let dark_now = ui.theme().is_dark();
+            if self.applied_dark_mode != Some(dark_now) {
+                self.applied_dark_mode = Some(dark_now);
+                crate::win_dark_menu::apply_dark_mode(dark_now);
+                // 强制重建一次托盘菜单 HMENU，确保菜单项按新主题重绘
+                self.tray_last_sync_on = None;
+            }
+        }
         if self.first_ui_frame {
             self.first_ui_frame = false;
             if self.always_on_top {
@@ -2315,6 +2550,36 @@ impl App for ClipSyncApp {
         }
 
         self.handle_hotkey_recording(ui);
+
+        if let Some(ev) = self.update_checker.poll() {
+            match ev {
+                UpdateEvent::Available(info, manual) => {
+                    if manual {
+                        ui.open_dialog("software_update");
+                    } else {
+                        self.pending_toasts.push_back(format!(
+                            "发现新版本 {}，可在「设置 → 更新」中查看",
+                            info.tag_name
+                        ));
+                    }
+                }
+                UpdateEvent::UpToDate(_tag, manual) => {
+                    if manual {
+                        self.pending_toasts.push_back(format!(
+                            "当前已是最新版本（v{}）",
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                    }
+                }
+                UpdateEvent::Failed(msg, manual) => {
+                    if manual {
+                        self.pending_toasts.push_back(format!("检查更新失败：{msg}"));
+                    } else {
+                        logger::log(format!("auto update check failed: {msg}"));
+                    }
+                }
+            }
+        }
 
         let t = ui.theme();
         ui.column().fill().bg(t.background).children(|ui| {
@@ -2529,6 +2794,9 @@ fn row_title(row: SRow) -> &'static str {
         SRow::HotkeyShow => "唤出主窗口快捷键",
         SRow::HotkeyToggle => "开关剪贴板同步快捷键",
         SRow::OpenConfigDir => "共享配置目录",
+        SRow::UpdateCheck => "检查更新",
+        SRow::UpdateStartup => "启动时自动检查更新",
+        SRow::Links => "相关链接 GitHub 仓库 发布版本 CPUI 官网",
     }
 }
 
