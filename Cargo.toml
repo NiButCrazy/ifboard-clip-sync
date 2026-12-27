@@ -1,0 +1,56 @@
+[package]
+name = "ifboard-clip-sync"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Ifboard LAN clipboard sync (Rust + CPUI, v3 protocol compatible)"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+cpui = { version = "0.4.3", features = ["png", "jpeg"] }
+cpui-desktop = "0.4.3"
+cpui-notify = "0.4.3"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+dirs = "6"
+rand = "0.8"
+chrono = "0.4"
+thiserror = "2"
+opener = "0.9"
+
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+socket2 = { version = "0.5", features = ["all"] }
+if-addrs = "0.14"
+
+aes-gcm = "0.10"
+p256 = { version = "0.13", features = ["ecdh"] }
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2"
+zeroize = "1"
+
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
