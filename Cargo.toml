@@ -1,6 +1,6 @@
 [package]
 name = "ifboard-clip-sync"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Ifboard LAN clipboard sync (Rust + CPUI, v3 protocol compatible)"
@@ -25,6 +25,7 @@ chrono = "0.4"
 thiserror = "2"
 
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 socket2 = { version = "0.5", features = ["all"] }

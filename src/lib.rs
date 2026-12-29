@@ -6,6 +6,7 @@ pub mod devices;
 pub mod discovery;
 pub mod dpapi;
 pub mod history;
+pub mod join;
 pub mod logger;
 pub mod protocol;
 pub mod sync_engine;

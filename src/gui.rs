@@ -22,6 +22,7 @@ use crate::clip_worker::{ClipWorkerHandle, WorkerJob};
 use crate::config::{SettingsStore, parse_hotkey_text, shortcut_to_csharp};
 use crate::devices::DeviceRegistry;
 use crate::history::{ClipEntry, ClipHistory};
+use crate::join::{self, JoinPairPhase, render_qr_rgba};
 use crate::logger;
 use crate::protocol::now_ms;
 use crate::sync_engine::{EngineCommand, EngineHandle, NetPorts, Win32ClipboardSink};
@@ -146,6 +147,8 @@ pub fn run_app() -> Result<(), cpui::Error> {
 
         search_query: String::new(),
         settings_open: false,
+        join_modal_open: false,
+        join_qr_cache: None,
         settings_section: SettingsSection::General,
         settings_query: String::new(),
         update_checker,
@@ -283,6 +286,7 @@ enum SRow {
     DarkTheme,
     Compact,
     PairStatus,
+    QrPair,
     PairInput,
     GenPair,
     Unpair,
@@ -337,7 +341,13 @@ const SGROUPS: &[SGroup] = &[
     SGroup {
         section: SettingsSection::Pairing,
         title: "配对码与钥匙",
-        rows: &[SRow::PairStatus, SRow::PairInput, SRow::GenPair, SRow::Unpair],
+        rows: &[
+            SRow::PairStatus,
+            SRow::QrPair,
+            SRow::PairInput,
+            SRow::GenPair,
+            SRow::Unpair,
+        ],
     },
     SGroup {
         section: SettingsSection::Shortcuts,
@@ -494,6 +504,8 @@ struct ClipSyncApp {
 
     search_query: String,
     settings_open: bool,
+    join_modal_open: bool,
+    join_qr_cache: Option<(u64, Bitmap)>,
     settings_section: SettingsSection,
     settings_query: String,
     update_checker: UpdateChecker,
@@ -852,6 +864,20 @@ impl ClipSyncApp {
         self.settings_section = section;
         self.settings_query.clear();
         self.settings_open = true;
+    }
+
+    fn open_join_modal(&mut self) {
+        // 先同步重置为「准备中」，避免首次绘制闪出上一次配对的结果文案
+        if let Ok(mut g) = self.engine.join_state.lock() {
+            *g = join::JoinPairState {
+                seq: join::next_join_seq(),
+                phase: JoinPairPhase::Qr,
+                ..Default::default()
+            };
+        }
+        self.join_qr_cache = None;
+        self.join_modal_open = true;
+        self.send_cmd(EngineCommand::StartJoinPairing);
     }
 
     fn set_appearance_pref(&mut self, ui: &mut Ui<'_>, pref: AppearancePref) {
@@ -1451,6 +1477,22 @@ impl ClipSyncApp {
             }
             option_row(
                 ui,
+                IconName::Smartphone,
+                "扫码配对",
+                Some("电脑显示一次性二维码，手机 Ifboard 扫码即可加入局域网同步".into()),
+                |ui| {
+                    if ui
+                        .button("配对二维码")
+                        .outline()
+                        .icon(IconName::Smartphone)
+                        .clicked()
+                    {
+                        self.open_join_modal();
+                    }
+                },
+            );
+            option_row(
+                ui,
                 IconName::Sync,
                 "立即同步",
                 Some("向当前在线设备请求同步并推送本机最新剪贴板".into()),
@@ -1651,6 +1693,7 @@ impl ClipSyncApp {
         let mut close = false;
         let allow_escape = self.recording_hotkey.is_none()
             && !self.preview_open
+            && !self.join_modal_open
             && !ui.is_dialog_open("confirm_exit");
 
         modal_card(
@@ -1699,6 +1742,281 @@ impl ClipSyncApp {
         );
 
         self.settings_open = open && !close;
+    }
+
+    fn render_join_modal(&mut self, ui: &mut Ui<'_>) {
+        // 与设置弹窗一致：关闭时也继续调用 modal_card，让淡出动画播放完整
+        let st = self
+            .engine
+            .join_state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+
+        let in_transition = matches!(
+            st.phase,
+            JoinPairPhase::Joining | JoinPairPhase::Finishing
+        );
+
+        // 二维码位图按会话序号缓存，避免每帧重新编码矩阵
+        let qr_bitmap: Option<Bitmap> = if st.phase == JoinPairPhase::Qr && !st.qr_text.is_empty() {
+            if let Some((cached_seq, bmp)) = &self.join_qr_cache {
+                if *cached_seq == st.seq {
+                    Some(bmp.clone())
+                } else {
+                    self.join_qr_cache = None;
+                    self.build_join_qr_bitmap(st.seq, &st.qr_text)
+                }
+            } else {
+                self.build_join_qr_bitmap(st.seq, &st.qr_text)
+            }
+        } else {
+            None
+        };
+
+        let mut open = self.join_modal_open;
+        let mut close = false;
+        let allow_escape = !in_transition
+            && self.recording_hotkey.is_none()
+            && !self.preview_open
+            && !ui.is_dialog_open("confirm_exit")
+            && !ui.is_dialog_open("confirm_clear");
+
+        modal_card(
+            ui,
+            ("join-qr", "panel"),
+            &mut open,
+            ModalSpec {
+                width: 420.0,
+                height: Some(540.0),
+                dim: 1.6,
+            },
+            allow_escape,
+            |ui| {
+                let t = ui.theme();
+                let dim = theme::text_dim(&t);
+                let body_text = theme::ink(&t);
+
+                ui.column().fill().items_stretch().children(|ui| {
+                    // 顶栏：标题 + 右上角关闭图标按钮（FeatherKit 弹窗样式）
+                    ui.row()
+                        .w_fill()
+                        .h(52.0)
+                        .pl(22)
+                        .pr(12)
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.text("扫码配对").font_semibold().text_size(16.0);
+                            if ui
+                                .button("关闭")
+                                .ghost()
+                                .icon(IconName::Close)
+                                .icon_only()
+                                .tooltip(if in_transition {
+                                    "配对正在收尾，请稍候"
+                                } else {
+                                    "关闭并取消本次配对"
+                                })
+                                .disabled(in_transition)
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+
+                    // 内容区
+                    ui.column()
+                        .fill()
+                        .w_fill()
+                        .px(24)
+                        .gap(12)
+                        .items_center()
+                        .justify_center()
+                        .children(|ui| {
+                            match st.phase {
+                                JoinPairPhase::Idle | JoinPairPhase::Qr => {
+                                    if let Some(bmp) = &qr_bitmap {
+                                        let (bw, bh) = bmp.size();
+                                        // 原生 GPU 圆角裁剪（style.clip + radius 走 within_rounded 抗锯齿层），无位图锯齿
+                                        ui.column()
+                                            .style(
+                                                Style::column()
+                                                    .w(bw as f32)
+                                                    .h(bh as f32)
+                                                    .rounded(12.0)
+                                                    .overflow_hidden(),
+                                            )
+                                            .children(|ui| {
+                                                ui.image(bmp).size(bw as f32, bh as f32);
+                                            });
+                                        let rem_ms = (st.expires_at_ms - now_ms()).max(0);
+                                        let mins = rem_ms / 60_000;
+                                        let secs = (rem_ms % 60_000) / 1_000;
+                                        ui.text(format!("有效剩余 {mins:02}:{secs:02} · 仅限局域网一次性配对"))
+                                            .text_sm()
+                                            .text_color(dim);
+                                        ui.text("1. 手机打开 Ifboard「同步设置向导 → 再加一台设备 → 扫一扫」")
+                                            .text_sm()
+                                            .text_color(body_text)
+                                            .w_fill();
+                                        ui.text("2. 扫描上方二维码，核对手机与电脑上显示的 4 位数字")
+                                            .text_sm()
+                                            .text_color(body_text)
+                                            .w_fill();
+                                        ui.text("3. 在电脑端点击「允许加入」，手机即自动填入配对码并开启同步")
+                                            .text_sm()
+                                            .text_color(dim)
+                                            .w_fill();
+                                    } else {
+                                        ui.spinner();
+                                        ui.text("正在准备局域网二维码…").text_sm().muted();
+                                    }
+                                }
+                                JoinPairPhase::Confirm => {
+                                    ui.text("收到手机配对请求")
+                                        .font_semibold()
+                                        .text_size(15.0)
+                                        .text_color(body_text);
+                                    ui.text(format!("设备：{}", st.peer_name))
+                                        .text_sm()
+                                        .text_color(dim);
+                                    ui.column()
+                                        .w_fill()
+                                        .rounded(RADIUS_CARD)
+                                        .py(20)
+                                        .items_center()
+                                        .gap(8)
+                                        .children(|ui| {
+                                            ui.text("核对数字").text_sm().muted();
+                                            ui.text(&st.verify_code)
+                                                .text_size(44.0)
+                                                .font_bold()
+                                                .mono()
+                                                .letter_spacing(8.0)
+                                                .text_color(body_text);
+                                        });
+                                    ui.text("请确认手机屏幕上显示的 4 位数字与此完全一致，以防误连")
+                                        .text_sm()
+                                        .text_color(dim);
+                                }
+                                JoinPairPhase::Joining => {
+                                    ui.spinner();
+                                    ui.text("正在向对方发送配对信息…").muted();
+                                }
+                                JoinPairPhase::Finishing => {
+                                    ui.spinner();
+                                    ui.text("已配对成功，正在完成收尾…")
+                                        .font_semibold()
+                                        .text_color(body_text);
+                                    ui.text("手机若询问是否搬设置，点「不用」即可（剪贴板配对已生效）")
+                                        .text_sm()
+                                        .muted();
+                                }
+                                JoinPairPhase::Done => {
+                                    ui.heading("配对完成");
+                                    ui.text(&st.message)
+                                        .text_sm()
+                                        .text_color(body_text);
+                                    ui.text("手机已换用配对码，局域网发现成功后会自动连上（主界面可查看连接状态）")
+                                        .text_sm()
+                                        .muted();
+                                }
+                                JoinPairPhase::Failed => {
+                                    ui.text("本次配对未完成")
+                                        .font_semibold()
+                                        .text_size(15.0)
+                                        .text_color(body_text);
+                                    ui.text(&st.message)
+                                        .text_sm()
+                                        .muted();
+                                    ui.text("临时二维码与临时端口已销毁，可直接生成新的二维码重试。")
+                                        .text_sm()
+                                        .muted();
+                                }
+                            }
+                        });
+
+                    // 底部按钮栏
+                    ui.row()
+                        .w_fill()
+                        .h(64.0)
+                        .px(20)
+                        .gap(8)
+                        .items_center()
+                        .justify_end()
+                        .children(|ui| {
+                            match st.phase {
+                                JoinPairPhase::Qr if qr_bitmap.is_some() => {
+                                    if ui
+                                        .button("复制配对文本")
+                                        .outline()
+                                        .icon(IconName::Copy)
+                                        .tooltip("复制二维码链接文本；仅写入剪贴板且不进入历史、不同步给其他设备")
+                                        .clicked()
+                                    {
+                                        if !st.qr_text.is_empty() {
+                                            let (tx, rx) = std_mpsc::channel();
+                                            self.worker.enqueue(WorkerJob::CopySensitive {
+                                                text: st.qr_text.clone(),
+                                                reply: tx,
+                                            });
+                                            self.pending_copy_rx.push(rx);
+                                        }
+                                    }
+                                    if ui.button("关闭").outline().clicked() {
+                                        close = true;
+                                    }
+                                }
+                                JoinPairPhase::Confirm => {
+                                    if ui.button("不允许").outline().clicked() {
+                                        self.send_cmd(EngineCommand::DecideJoinPairing {
+                                            allow: false,
+                                        });
+                                    }
+                                    if ui.button("允许加入").primary().clicked() {
+                                        self.send_cmd(EngineCommand::DecideJoinPairing {
+                                            allow: true,
+                                        });
+                                    }
+                                }
+                                JoinPairPhase::Done => {
+                                    if ui.button("完成").primary().clicked() {
+                                        close = true;
+                                    }
+                                }
+                                JoinPairPhase::Failed => {
+                                    if ui.button("换一个码").outline().icon(IconName::Sync).clicked() {
+                                        self.send_cmd(EngineCommand::StartJoinPairing);
+                                    }
+                                    if ui.button("关闭").primary().clicked() {
+                                        close = true;
+                                    }
+                                }
+                                _ => {
+                                    if !in_transition && ui.button("关闭").outline().clicked() {
+                                        close = true;
+                                    }
+                                }
+                            }
+                        });
+                });
+            },
+        );
+
+        let prev_open = self.join_modal_open;
+        self.join_modal_open = open && !close;
+        if prev_open && !self.join_modal_open {
+            self.send_cmd(EngineCommand::CancelJoinPairing);
+        }
+    }
+
+    fn build_join_qr_bitmap(&mut self, seq: u64, text: &str) -> Option<Bitmap> {
+        // scale=5、静区 4 模块（20px 白边），圆角半径 15px（小于静区宽度，不裁到模块）
+        let (w, h, rgba) = render_qr_rgba(text, 5, 4).ok()?;
+        let bmp = Bitmap::from_rgba(w, h, rgba)?;
+        self.join_qr_cache = Some((seq, bmp.clone()));
+        Some(bmp)
     }
 
     fn update_status_desc(&self) -> String {
@@ -1954,6 +2272,17 @@ impl ClipSyncApp {
                     }
                 });
             }
+            SRow::QrPair => option_row(ui, IconName::Smartphone, "扫码配对（推荐）", Some("电脑显示一次性二维码，手机 Ifboard 扫码即可加入局域网同步（免手输配对码）".into()), |ui| {
+                if ui
+                    .button("配对二维码")
+                    .primary()
+                    .small()
+                    .icon(IconName::Smartphone)
+                    .clicked()
+                {
+                    self.open_join_modal();
+                }
+            }),
             SRow::PairInput => option_row(ui, IconName::Link, "输入配对码", Some("可输入手机或另一台电脑已有的 24 位配对码".into()), |ui| {
                 ui.row().w_fill().gap(8).children(|ui| {
                     ui.text_input(&mut self.pair_input)
@@ -2597,6 +2926,7 @@ impl App for ClipSyncApp {
         });
 
         self.render_settings_modal(ui);
+        self.render_join_modal(ui);
         self.render_image_preview_modal(ui);
         self.render_dialogs(ui);
     }
@@ -2788,6 +3118,7 @@ fn row_title(row: SRow) -> &'static str {
         SRow::DarkTheme => "深色配色",
         SRow::Compact => "紧凑控件密度",
         SRow::PairStatus => "配对状态",
+        SRow::QrPair => "扫码配对 二维码 手机扫码加入",
         SRow::PairInput => "输入配对码",
         SRow::GenPair => "生成新配对码",
         SRow::Unpair => "解除配对",

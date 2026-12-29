@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
-use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot, watch};
 use zeroize::Zeroize;
 
 use crate::clip_worker::{ClipWorkerHandle, OwnWriteState, WorkerEvent, WorkerJob, WritePayload};
@@ -21,6 +21,7 @@ use crate::crypto::{
 use crate::devices::DeviceRegistry;
 use crate::discovery::{build_discovery_reply, verify_discovery_request};
 use crate::history::ClipHistory;
+use crate::join::{self, JoinHost, JoinPairPhase, JoinPairState, next_join_seq, update_join_view};
 use crate::logger;
 use crate::protocol::{
     ClipItem, ClipMessage, MAX_FILES_PER_COPY, MAX_FRAME, MAX_LAN_ITEM, TCP_PORT, UDP_PORT,
@@ -147,6 +148,9 @@ pub enum EngineCommand {
     ForgetDevice { id: String },
     LocalPublishDone { sent: usize },
     LocalFilesProcessed { items: Vec<ProcessedLocalFile> },
+    StartJoinPairing,
+    CancelJoinPairing,
+    DecideJoinPairing { allow: bool },
     Shutdown { ack: oneshot::Sender<()> },
 }
 
@@ -170,6 +174,7 @@ pub struct EngineHandle {
     pub history: Arc<StdMutex<ClipHistory>>,
     pub ui_state: Arc<StdMutex<UiStateSnapshot>>,
     pub ui_version: Arc<AtomicU64>,
+    pub join_state: Arc<StdMutex<JoinPairState>>,
     pub toast_rx: StdMutex<mpsc::UnboundedReceiver<ToastRequest>>,
 }
 
@@ -220,6 +225,7 @@ impl EngineHandle {
         let (toast_tx, toast_rx) = mpsc::unbounded_channel();
         let ui_state = Arc::new(StdMutex::new(UiStateSnapshot::default()));
         let ui_version = Arc::new(AtomicU64::new(0));
+        let join_state = Arc::new(StdMutex::new(JoinPairState::default()));
 
         let core = EngineCore::new(
             settings.clone(),
@@ -229,6 +235,7 @@ impl EngineHandle {
             ports,
             ui_state.clone(),
             ui_version.clone(),
+            join_state.clone(),
             toast_tx,
             cmd_tx.clone(),
             worker_event_rx,
@@ -257,6 +264,7 @@ impl EngineHandle {
             history,
             ui_state,
             ui_version,
+            join_state,
             toast_rx: StdMutex::new(toast_rx),
         }
     }
@@ -369,6 +377,14 @@ impl Session {
             .map(|s| s.clone())
             .unwrap_or_else(|_| "手机".into())
     }
+
+    /// 是否还有未收到回执的剪贴板消息正在发送（用于避免顶掉正在发送中的同设备旧连接）
+    fn is_awaiting_ack(&self) -> bool {
+        self.pending_acks
+            .lock()
+            .map(|p| !p.is_empty())
+            .unwrap_or(false)
+    }
 }
 
 struct NetShared {
@@ -418,11 +434,13 @@ enum EngineInternal {
     SyncRequested {
         ss: Weak<Session>,
         last: Option<String>,
+        got: Option<String>,
         latest: bool,
     },
     CatchUp {
         ss: Weak<Session>,
         last: Option<String>,
+        got: Option<String>,
         peer_from: String,
     },
     RenameFromPeer {
@@ -441,6 +459,9 @@ struct EngineCore {
     ports: NetPorts,
     ui_state: Arc<StdMutex<UiStateSnapshot>>,
     ui_version: Arc<AtomicU64>,
+    join_state: Arc<StdMutex<JoinPairState>>,
+    join_cancel_tx: Option<watch::Sender<bool>>,
+    join_decide_tx: Arc<StdMutex<Option<oneshot::Sender<bool>>>>,
     toast_tx: mpsc::UnboundedSender<ToastRequest>,
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     internal_tx: mpsc::UnboundedSender<EngineInternal>,
@@ -469,6 +490,7 @@ impl EngineCore {
         ports: NetPorts,
         ui_state: Arc<StdMutex<UiStateSnapshot>>,
         ui_version: Arc<AtomicU64>,
+        join_state: Arc<StdMutex<JoinPairState>>,
         toast_tx: mpsc::UnboundedSender<ToastRequest>,
         cmd_tx: mpsc::UnboundedSender<EngineCommand>,
         worker_event_rx: mpsc::UnboundedReceiver<WorkerEvent>,
@@ -483,6 +505,9 @@ impl EngineCore {
             ports,
             ui_state,
             ui_version,
+            join_state,
+            join_cancel_tx: None,
+            join_decide_tx: Arc::new(StdMutex::new(None)),
             toast_tx,
             cmd_tx,
             internal_tx,
@@ -503,6 +528,7 @@ impl EngineCore {
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(EngineCommand::Shutdown { ack }) => {
+                            self.cancel_join_pairing();
                             self.stop_network();
                             self.sink.set_monitor_enabled(false);
                             let _ = ack.send(());
@@ -528,6 +554,7 @@ impl EngineCore {
                 }
             }
         }
+        self.cancel_join_pairing();
         self.stop_network();
         self.sink.set_monitor_enabled(false);
     }
@@ -679,10 +706,196 @@ impl EngineCore {
             EngineCommand::LocalFilesProcessed { items } => {
                 self.apply_local_files(items).await;
             }
+            EngineCommand::StartJoinPairing => self.start_join_pairing(),
+            EngineCommand::CancelJoinPairing => self.cancel_join_pairing(),
+            EngineCommand::DecideJoinPairing { allow } => {
+                if let Ok(mut slot) = self.join_decide_tx.lock() {
+                    if let Some(tx) = slot.take() {
+                        let _ = tx.send(allow);
+                    }
+                }
+            }
             EngineCommand::Shutdown { .. } => {}
         }
     }
 
+    fn cancel_join_pairing(&mut self) {
+        if let Some(tx) = self.join_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Ok(mut slot) = self.join_decide_tx.lock() {
+            slot.take();
+        }
+        let seq = next_join_seq();
+        if let Ok(mut g) = self.join_state.lock() {
+            *g = JoinPairState {
+                seq,
+                ..Default::default()
+            };
+        }
+        self.bump_ui();
+    }
+
+    fn start_join_pairing(&mut self) {
+        if let Some(tx) = self.join_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Ok(mut slot) = self.join_decide_tx.lock() {
+            slot.take();
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.join_cancel_tx = Some(cancel_tx);
+
+        let seq = next_join_seq();
+        if let Ok(mut g) = self.join_state.lock() {
+            *g = JoinPairState {
+                seq,
+                phase: JoinPairPhase::Qr,
+                ..Default::default()
+            };
+        }
+        let self_name = self.display_self_name(&self.settings.snapshot().device_id);
+        tokio::spawn(run_join_pairing_flow(
+            seq,
+            self.settings.clone(),
+            self.cmd_tx.clone(),
+            self.join_state.clone(),
+            self.join_decide_tx.clone(),
+            self_name,
+            cancel_rx,
+        ));
+        self.bump_ui();
+    }
+}
+
+/// 后台执行纯局域网扫码配对流程；每一步只更新仍属于本次 `seq` 的视图状态。
+async fn run_join_pairing_flow(
+    seq: u64,
+    settings: Arc<SettingsStore>,
+    cmd_tx: mpsc::UnboundedSender<EngineCommand>,
+    view: Arc<StdMutex<JoinPairState>>,
+    decide_slot: Arc<StdMutex<Option<oneshot::Sender<bool>>>>,
+    self_name: String,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let secret = random_bytes::<15>();
+    let host = match JoinHost::bind(secret, self_name).await {
+        Ok(h) => h,
+        Err(e) => {
+            update_join_view(&view, seq, |s| {
+                s.phase = JoinPairPhase::Failed;
+                s.message = e;
+            });
+            return;
+        }
+    };
+    let expires_at = host.expires_at_ms();
+    let qr_text = host.ticket_text().to_string();
+    update_join_view(&view, seq, |s| {
+        s.phase = JoinPairPhase::Qr;
+        s.qr_text = qr_text;
+        s.expires_at_ms = expires_at;
+        s.message = String::new();
+    });
+
+    let remaining_ms = (expires_at - now_ms()).max(0) as u64;
+    let Some(mut sess) = host
+        .wait_session(Duration::from_millis(remaining_ms), cancel_rx.clone())
+        .await
+    else {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        update_join_view(&view, seq, |s| {
+            s.phase = JoinPairPhase::Failed;
+            s.qr_text.clear();
+            s.message = "二维码已过期（5 分钟内未被成功扫描），请换一个码重试".into();
+        });
+        return;
+    };
+
+    update_join_view(&view, seq, |s| {
+        s.phase = JoinPairPhase::Confirm;
+        s.verify_code = sess.verify_code.clone();
+        s.peer_name = sess.peer_name.clone();
+        s.peer_plat = sess.peer_plat.clone();
+        s.expires_at_ms = 0;
+    });
+
+    let (dtx, drx) = oneshot::channel::<bool>();
+    if let Ok(mut slot) = decide_slot.lock() {
+        *slot = Some(dtx);
+    }
+    let decision = tokio::select! {
+        _ = cancel_rx.wait_for(|v| *v) => None,
+        r = tokio::time::timeout(join::DECIDE_TIMEOUT, drx) => r.ok().and_then(|v| v.ok()),
+    };
+    if let Ok(mut slot) = decide_slot.lock() {
+        slot.take();
+    }
+    let cancelled = *cancel_rx.borrow();
+    let allow = decision.unwrap_or(false) && !cancelled;
+    if !allow {
+        if cancelled {
+            sess.shutdown().await;
+            return;
+        }
+        join::send_deny(&mut sess).await;
+        update_join_view(&view, seq, |s| {
+            s.phase = JoinPairPhase::Failed;
+            s.message = if decision.is_some() {
+                "已拒绝本次配对请求".into()
+            } else {
+                "超过 3 分钟未确认，本次配对请求已失效".into()
+            };
+        });
+        return;
+    }
+
+    // 本机已有配对码则直接把现有配对码交给对方，电脑端同步连接保持不动；
+    // 本机尚未配对时现场生成新钥匙给对方，对方确认后本机保存并启动同步服务。
+    let had_pair = settings.pair_secret().is_some();
+    let code = settings.pairing_code().unwrap_or_else(|| {
+        format_pairing_code(&random_bytes::<15>()).unwrap_or_default()
+    });
+    update_join_view(&view, seq, |s| {
+        s.phase = JoinPairPhase::Joining;
+        s.message = String::new();
+    });
+    if !join::allow_join(&mut sess, &code).await {
+        sess.shutdown().await;
+        update_join_view(&view, seq, |s| {
+            s.phase = JoinPairPhase::Failed;
+            s.message = format!("「{}」未完成加入确认，本次配对已取消", s.peer_name);
+        });
+        return;
+    }
+
+    if !had_pair {
+        let (rtx, rrx) = oneshot::channel();
+        let _ = cmd_tx.send(EngineCommand::PairWithCode {
+            code,
+            reply: rtx,
+        });
+        match rrx.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => logger::log(format!("qr pair PairWithCode failed: {e}")),
+            Err(_) => logger::log("qr pair PairWithCode channel dropped"),
+        }
+    }
+
+    update_join_view(&view, seq, |s| {
+        s.phase = JoinPairPhase::Finishing;
+    });
+    let _ = join::serve_no_settings(&mut sess).await;
+    sess.shutdown().await;
+    update_join_view(&view, seq, |s| {
+        s.phase = JoinPairPhase::Done;
+        s.message = format!("「{}」已加入局域网同步", s.peer_name);
+    });
+}
+
+impl EngineCore {
     async fn rename_device(&mut self, id: &str, name_opt: Option<String>) {
         if id.is_empty() {
             return;
@@ -914,41 +1127,22 @@ impl EngineCore {
             EngineInternal::CatchUp {
                 ss,
                 last,
+                got,
                 peer_from,
             } => {
                 let Some(ss) = ss.upgrade() else { return };
                 if !self.settings.snapshot().clip_sync_active() {
                     return;
                 }
-                let idx = last
-                    .as_deref()
-                    .and_then(|l| self.history_cache.iter().position(|h| h.id == l));
-                let pending: Vec<ClipItem> = match idx {
-                    Some(i) => self.history_cache.iter().skip(i + 1).cloned().collect(),
-                    None => {
-                        if self.history_cache.is_empty()
-                            || self.history_cache.last().map(|h| h.id.as_str())
-                                == last.as_deref()
-                        {
-                            Vec::new()
-                        } else {
-                            vec![self.history_cache.last().unwrap().clone()]
-                        }
-                    }
-                };
-                let mut to_send: Vec<ClipItem> = pending
-                    .into_iter()
-                    .filter(|it| {
-                        it.from != peer_from
-                            && it.from != ss.device_id
-                            && (!it.hist || ss.hist)
-                    })
-                    .collect();
-                if self.settings.snapshot().clip_connect_latest_only && to_send.len() > 1 {
-                    if let Some(last_it) = to_send.last().cloned() {
-                        to_send = vec![last_it];
-                    }
-                }
+                let to_send = compute_catchup_items(
+                    &self.history_cache,
+                    &peer_from,
+                    &ss.device_id,
+                    ss.hist,
+                    last.as_deref(),
+                    got.as_deref(),
+                    self.settings.snapshot().clip_connect_latest_only,
+                );
                 if to_send.is_empty() {
                     return;
                 }
@@ -971,13 +1165,17 @@ impl EngineCore {
             EngineInternal::SyncRequested {
                 ss,
                 last,
+                got,
                 latest,
             } => {
                 let Some(ss) = ss.upgrade() else { return };
                 let synced = compute_syncreq_items(
                     &self.history_cache,
-                    &ss,
+                    &ss.device_id,
+                    &ss.conn_id,
+                    ss.hist,
                     last.as_deref(),
+                    got.as_deref(),
                     latest,
                     self.settings.snapshot().clip_connect_latest_only,
                 );
@@ -1440,32 +1638,116 @@ fn process_local_paths(paths: Vec<std::path::PathBuf>) -> Vec<ProcessedLocalFile
     out
 }
 
+/// 解析对端报告的已收到 id 集合（None 表示对端没带 got 字段，Some(空集) 表示带了但为空）
+fn parse_got(raw: Option<&str>) -> Option<HashSet<String>> {
+    raw.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+/// 上游 ClipBatch.Missed 核心（局域网消息不带 batch 字段）：history 从旧到新；
+/// 认识 last 补其后，不认识或为空只补最新一条；剔除 last 本身与 got 已收到的 id。
+fn missed_after(
+    history: &[ClipItem],
+    last_id: Option<&str>,
+    got: Option<&HashSet<String>>,
+) -> Vec<ClipItem> {
+    if history.is_empty() {
+        return Vec::new();
+    }
+    let last_norm = last_id.unwrap_or("");
+    let pos = if last_norm.is_empty() {
+        None
+    } else {
+        history.iter().position(|it| it.id == last_norm)
+    };
+    let candidates: Vec<&ClipItem> = match pos {
+        Some(idx) => history[idx + 1..].iter().collect(),
+        None => history.last().into_iter().collect(),
+    };
+    candidates
+        .into_iter()
+        .filter(|it| {
+            it.id != last_norm && got.map(|g| !g.contains(&it.id)).unwrap_or(true)
+        })
+        .cloned()
+        .collect()
+}
+
+fn compute_catchup_items(
+    history: &[ClipItem],
+    peer_from: &str,
+    peer_device_id: &str,
+    peer_hist: bool,
+    last: Option<&str>,
+    got_raw: Option<&str>,
+    latest_only: bool,
+) -> Vec<ClipItem> {
+    let got = parse_got(got_raw);
+    let mut to_send: Vec<ClipItem> = missed_after(history, last, got.as_ref())
+        .into_iter()
+        .filter(|it| {
+            it.from != peer_from && it.from != peer_device_id && (!it.hist || peer_hist)
+        })
+        .collect();
+    if latest_only && to_send.len() > 1 {
+        if let Some(last_it) = to_send.last().cloned() {
+            to_send = vec![last_it];
+        }
+    }
+    to_send
+}
+
 fn compute_syncreq_items(
     history: &[ClipItem],
-    ss: &Session,
+    peer_device_id: &str,
+    peer_conn_id: &str,
+    peer_hist: bool,
     last_id: Option<&str>,
+    got_raw: Option<&str>,
     latest: bool,
     latest_only: bool,
 ) -> Vec<ClipItem> {
+    let got = parse_got(got_raw);
     if latest {
-        let filtered: Vec<ClipItem> = history
+        // 与上游 C# 一致：最近 HISTORY_SIZE 条非历史内容 ∪（对端带 got 时的）漏发非历史内容，按时间序去重发送
+        let recent: Vec<ClipItem> = history
+            .iter()
+            .filter(|h| !h.hist && h.from != peer_device_id && h.from != peer_conn_id)
+            .cloned()
+            .collect();
+        let skip = recent.len().saturating_sub(HISTORY_SIZE);
+        let recent_tail: Vec<ClipItem> = recent.into_iter().skip(skip).collect();
+        let recent_ids: HashSet<&str> = recent_tail.iter().map(|h| h.id.as_str()).collect();
+        let missed_ids: HashSet<String> = if got.is_some() {
+            missed_after(history, last_id, got.as_ref())
+                .into_iter()
+                .filter(|h| !h.hist)
+                .map(|h| h.id)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        return history
             .iter()
             .filter(|h| {
-                !h.hist && h.from != ss.device_id && h.from != ss.conn_id && (!h.hist || ss.hist)
+                h.from != peer_device_id
+                    && h.from != peer_conn_id
+                    && (recent_ids.contains(h.id.as_str()) || missed_ids.contains(&h.id))
             })
             .cloned()
             .collect();
-        let n = filtered.len();
-        let skip = n.saturating_sub(HISTORY_SIZE);
-        return filtered.into_iter().skip(skip).collect();
     }
-    let missed: Vec<ClipItem> = match last_id.and_then(|l| history.iter().position(|h| h.id == l)) {
-        Some(idx) => history.iter().skip(idx + 1).cloned().collect(),
-        None => history.iter().rev().take(1).rev().cloned().collect(),
-    };
-    let mut synced: Vec<ClipItem> = missed
+
+    let mut synced: Vec<ClipItem> = missed_after(history, last_id, got.as_ref())
         .into_iter()
-        .filter(|it| it.from != ss.device_id && it.from != ss.conn_id && (!it.hist || ss.hist))
+        .filter(|it| {
+            it.from != peer_device_id && it.from != peer_conn_id && (!it.hist || peer_hist)
+        })
         .collect();
     if latest_only && synced.len() > 1 {
         if let Some(last) = synced.last().cloned() {
@@ -1841,9 +2123,9 @@ async fn handle_client(
 
     pending_guard.release();
 
-    // 同 ConnId 旧连接关闭
+    // 同 ConnId 旧连接关闭：跳过正在等 ack 回执的发送中会话（与上游 !old.Sending 一致），避免丢消息
     for old in net.session_snapshot() {
-        if !conn_id.is_empty() && old.conn_id == conn_id {
+        if !conn_id.is_empty() && old.conn_id == conn_id && !old.is_awaiting_ack() {
             old.close();
         }
     }
@@ -1886,6 +2168,7 @@ async fn handle_client(
     let _ = net.internal_tx.send(EngineInternal::CatchUp {
         ss: Arc::downgrade(&session),
         last: first.str("last").map(str::to_string),
+        got: first.str("got").map(str::to_string),
         peer_from: conn_id.clone(),
     });
 
@@ -1935,6 +2218,7 @@ async fn handle_client(
                         let _ = net.internal_tx.send(EngineInternal::SyncRequested {
                             ss: Arc::downgrade(&session),
                             last: m.str("last").map(str::to_string),
+                            got: m.str("got").map(str::to_string),
                             latest: m.long("latest") == 1,
                         });
                     }
@@ -1962,4 +2246,156 @@ async fn handle_client(
     session.writer.shutdown().await;
     net.devices.touch(&session.device_id);
     let _ = net.internal_tx.send(EngineInternal::SessionsChanged);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, from: &str, hist: bool) -> ClipItem {
+        ClipItem {
+            id: id.into(),
+            mime: "text/plain".into(),
+            data: format!("text-{id}").into_bytes(),
+            ts: 1_000_000,
+            from: from.into(),
+            name: None,
+            file: None,
+            hist,
+        }
+    }
+
+    fn ids(items: &[ClipItem]) -> Vec<&str> {
+        items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn parse_got_distinguishes_missing_and_present() {
+        assert_eq!(parse_got(None), None);
+        assert_eq!(parse_got(Some("")), Some(HashSet::new()));
+        let g = parse_got(Some("a,b,, a ")).unwrap();
+        assert_eq!(g.len(), 2);
+        assert!(g.contains("a") && g.contains("b"));
+    }
+
+    #[test]
+    fn missed_after_filters_got_and_unknown_last() {
+        let history = vec![
+            item("h0", "self", false),
+            item("h1", "self", false),
+            item("h2", "peer1", false),
+            item("h3", "self", true),
+            item("h4", "self", false),
+        ];
+        let none_got = None;
+        // 认识 last：只取其后并过滤 got（h3 是 hist，missed_after 本身不过滤 hist，留给上层按 peer_hist 过滤）
+        let got = parse_got(Some("h2"));
+        let m = missed_after(&history, Some("h1"), got.as_ref());
+        assert_eq!(ids(&m), vec!["h3", "h4"]);
+
+        // 空字符串 last 视同没带，只取最新一条（已在其 got 里则返回空）
+        assert_eq!(ids(&missed_after(&history, Some(""), none_got)), vec!["h4"]);
+        assert!(missed_after(&history, Some(""), parse_got(Some("h4")).as_ref()).is_empty());
+
+        // 不认识 last 只取最新一条
+        assert_eq!(
+            ids(&missed_after(&history, Some("unknown-id"), none_got)),
+            vec!["h4"]
+        );
+    }
+
+    #[test]
+    fn catchup_respects_got_hist_capability_and_latest_only() {
+        let history = vec![
+            item("c1", "self", false),
+            item("c2", "peer_conn", false), // 对方自己发来的，不回传
+            item("h1", "self", true),
+            item("c3", "self", false),
+            item("c4", "self", false),
+        ];
+        // 对方 peer_hist=false 时跳过 hist，过滤 got 已收到的 c3
+        let got = parse_got(Some("c3"));
+        let out = compute_catchup_items(
+            &history,
+            "peer_conn",
+            "peer_dev",
+            false,
+            Some("c1"),
+            Some("c3"),
+            false,
+        );
+        assert_eq!(ids(&out), vec!["c4"]);
+        let _ = got;
+
+        // latest_only=true 且对方支持 hist 时只取最新一条非本端项
+        let out_latest = compute_catchup_items(
+            &history,
+            "peer_conn",
+            "peer_dev",
+            true,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(ids(&out_latest), vec!["c4"]);
+
+        // 若对方自己就是最新项来源，不会因为对方自己的消息触发回发
+        let history_peer_last = vec![item("p1", "peer_dev", false)];
+        assert!(compute_catchup_items(
+            &history_peer_last,
+            "peer_conn",
+            "peer_dev",
+            true,
+            None,
+            None,
+            false,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn syncreq_latest_includes_recent_and_got_uncovered_missed() {
+        // 造 8 条本端非历史内容（超过 HISTORY_SIZE=5）
+        let mut history: Vec<ClipItem> = (0..8).map(|i| item(&format!("r{i}"), "self", false)).collect();
+        // 手机声称只收到了 r6/r7，last 是更早的 r0（模拟多文件/断线场景）
+        let out = compute_syncreq_items(
+            &history,
+            "peer_dev",
+            "peer_conn",
+            true,
+            Some("r0"),
+            Some("r6,r7"),
+            true,
+            true,
+        );
+        // recent_tail = r3..r7；missed 非 got = r1, r2, r3, r4, r5 -> 合并保序为 r1..r7（不含 r0、r8 不存在）
+        assert_eq!(ids(&out), vec!["r1", "r2", "r3", "r4", "r5", "r6", "r7"]);
+
+        // 对方不带 got 字段（None）时只回最近 5 条非历史内容
+        let out_no_got = compute_syncreq_items(
+            &history,
+            "peer_dev",
+            "peer_conn",
+            true,
+            Some("r0"),
+            None,
+            true,
+            true,
+        );
+        assert_eq!(ids(&out_no_got), vec!["r3", "r4", "r5", "r6", "r7"]);
+
+        // latest=false 走漏发逻辑并受 latest_only 裁剪
+        history.push(item("r8", "self", false));
+        let out_auto = compute_syncreq_items(
+            &history,
+            "peer_dev",
+            "peer_conn",
+            true,
+            Some("r5"),
+            Some("r6"),
+            false,
+            true,
+        );
+        assert_eq!(ids(&out_auto), vec!["r8"]);
+    }
 }
